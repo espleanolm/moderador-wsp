@@ -2,15 +2,24 @@ const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, delay } 
 const P = require('pino');
 const fs = require('fs');
 const path = require('path');
+const http = require('http'); // 👈 NUEVO: servidor HTTP para Render
 
 const NUMERO_DUENO = '5492646795440';
 const ARCHIVO_DATOS = path.join(__dirname, 'data.json');
 const CARPETA_AUTH = 'auth';
 const LOGGER = P({ level: 'silent' });
+const PORT = process.env.PORT || 3000; // 👈 NUEVO
+
+// 👈 NUEVO: servidor HTTP mínimo para que Render no mate el servicio
+http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('Moderador WSP activo');
+}).listen(PORT, () => console.log(`🌐 HTTP escuchando en puerto ${PORT}`));
 
 let sock = null;
 let reconectando = false;
 let codigoSolicitado = false;
+let esperandoCodigo = false; // 👈 NUEVO: bandera para pedir código cuando conecte
 
 let datos = { grupos: {}, suspendidos: {}, antiFlood: {}, antiSpam: {}, metadataCache: {} };
 
@@ -235,6 +244,24 @@ async function iniciarBot() {
 
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect } = update;
+
+    // 👈 NUEVO: pedir el código SOLO cuando la conexión esté abierta
+    if (connection === 'open') {
+      console.log('✅ CONECTADO!');
+      if (!sock.authState.creds.registered && !codigoSolicitado) {
+        codigoSolicitado = true;
+        try {
+          await delay(1500);
+          const codigo = await sock.requestPairingCode(NUMERO_DUENO);
+          console.log(`📱 CODIGO DE VINCULACION: ${codigo}`);
+          console.log('⏳ Esperando que vincules el dispositivo...');
+        } catch (e) {
+          console.error('❌ Error solicitando código:', e.message);
+          codigoSolicitado = false;
+        }
+      }
+    }
+
     if (connection === 'close') {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
@@ -247,23 +274,8 @@ async function iniciarBot() {
       } else if (!sock.authState.creds.registered) {
         console.log('⏸️ Aún no vinculado. Esperando que ingreses el código...');
       }
-    } else if (connection === 'open') {
-      console.log('✅ CONECTADO!');
     }
   });
-
-  if (!sock.authState.creds.registered && !codigoSolicitado) {
-    codigoSolicitado = true;
-    try {
-      await delay(2000);
-      const codigo = await sock.requestPairingCode(NUMERO_DUENO);
-      console.log(`📱 CODIGO DE VINCULACION: ${codigo}`);
-      console.log('⏳ Esperando que vincules el dispositivo...');
-    } catch (e) {
-      console.error('❌ Error solicitando código:', e.message);
-      codigoSolicitado = false;
-    }
-  }
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
