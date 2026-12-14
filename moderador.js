@@ -1,16 +1,15 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, delay } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, delay, Browsers } = require('@whiskeysockets/baileys'); // 👈 Browsers
 const P = require('pino');
 const fs = require('fs');
 const path = require('path');
-const http = require('http'); // 👈 NUEVO: servidor HTTP para Render
+const http = require('http');
 
 const NUMERO_DUENO = '5492646795440';
 const ARCHIVO_DATOS = path.join(__dirname, 'data.json');
 const CARPETA_AUTH = 'auth';
 const LOGGER = P({ level: 'silent' });
-const PORT = process.env.PORT || 3000; // 👈 NUEVO
+const PORT = process.env.PORT || 3000;
 
-// 👈 NUEVO: servidor HTTP mínimo para que Render no mate el servicio
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain' });
   res.end('Moderador WSP activo');
@@ -19,7 +18,7 @@ http.createServer((req, res) => {
 let sock = null;
 let reconectando = false;
 let codigoSolicitado = false;
-let esperandoCodigo = false; // 👈 NUEVO: bandera para pedir código cuando conecte
+let intentosCodigo = 0; // 👈 NUEVO: máximo 3 intentos
 
 let datos = { grupos: {}, suspendidos: {}, antiFlood: {}, antiSpam: {}, metadataCache: {} };
 
@@ -236,30 +235,49 @@ async function manejarParticipantes(update) {
   } catch (e) {}
 }
 
+// 👈 NUEVO: función que pide el código con reintentos controlados
+async function pedirCodigo() {
+  if (codigoSolicitado) return;
+  codigoSolicitado = true;
+  while (intentosCodigo < 3) {
+    intentosCodigo++;
+    try {
+      await delay(1500);
+      const codigo = await sock.requestPairingCode(NUMERO_DUENO);
+      console.log(`📱 CODIGO DE VINCULACION: ${codigo}`);
+      console.log('⏳ Esperando que vincules el dispositivo...');
+      return; // éxito
+    } catch (e) {
+      console.log(`⚠️ Intento ${intentosCodigo}/3 fallido: ${e.message}`);
+      if (intentosCodigo < 3) await delay(3000); // esperar antes de reintentar
+    }
+  }
+  console.log('❌ No se pudo obtener el código. Hacé Manual Deploy en Render para reintentar.');
+  codigoSolicitado = false; // permitir reintento en próximo deploy
+  intentosCodigo = 0;
+}
+
 async function iniciarBot() {
   cargarDatos();
   const { state, saveCreds } = await useMultiFileAuthState(CARPETA_AUTH);
-  sock = makeWASocket({ auth: state, logger: LOGGER, printQRInTerminal: false });
+  sock = makeWASocket({
+    auth: state,
+    logger: LOGGER,
+    printQRInTerminal: false,
+    browser: Browsers.ubuntu('Chrome') // 👈 NUEVO: browser válido
+  });
   sock.ev.on('creds.update', saveCreds);
+
+  // 👈 NUEVO: pedir el código apenas se crea el socket, sin esperar 'open'
+  if (!sock.authState.creds.registered) {
+    pedirCodigo(); // no await, se ejecuta en paralelo
+  }
 
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect } = update;
 
-    // 👈 NUEVO: pedir el código SOLO cuando la conexión esté abierta
     if (connection === 'open') {
       console.log('✅ CONECTADO!');
-      if (!sock.authState.creds.registered && !codigoSolicitado) {
-        codigoSolicitado = true;
-        try {
-          await delay(1500);
-          const codigo = await sock.requestPairingCode(NUMERO_DUENO);
-          console.log(`📱 CODIGO DE VINCULACION: ${codigo}`);
-          console.log('⏳ Esperando que vincules el dispositivo...');
-        } catch (e) {
-          console.error('❌ Error solicitando código:', e.message);
-          codigoSolicitado = false;
-        }
-      }
     }
 
     if (connection === 'close') {
