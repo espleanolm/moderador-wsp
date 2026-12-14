@@ -4,9 +4,10 @@ const exp = require('express')
 const pin = require('pino')
 const fss = require('fs')
 
-// ================= CONFIG =================
-const MI_NUM = process.env.NUMERO || '5492640000000'
-const NUM_ADM = ['5492640000000']
+// ================= CONFIG - CAMBIA TU NUMERO ACA =================
+// Sin +, sin espacios, sin guiones. Ej Argentina: 54 + 9 + tu numero
+const MI_NUM = process.env.NUMERO || '5492646795440'
+const NUM_ADM = ['5492646795440'] // TU NUMERO, sos vos el admin porque el bot usa tu numero
 
 // ================= BANDERAS -> CODIGO =================
 const BAN_A_COD = {
@@ -90,10 +91,22 @@ async function iniBot() {
 
   con.ev.on('messages.upsert', async ({ messages: men }) => {
     const msg = men[0]
-    if (!msg.message || msg.key.fromMe) return
+    if (!msg.message) return
+
+    // === CORREGIDO: EL BOT USA TU NUMERO ===
+    // Si el mensaje es mio, solo deja pasar los comandos
+    // Si es un mensaje normal mio, no lo modera
+    const esMio = msg.key.fromMe
+    const texTemp = (msg.message.conversation || msg.message.extendedTextMessage?.text || "").toLowerCase().trim()
+    if (esMio) {
+      if (!texTemp.startsWith('+') && !texTemp.startsWith('-') && !texTemp.startsWith('.')) return
+      // Si es comando mio, sigue abajo para ejecutarlo
+    }
+
     const idGru = msg.key.remoteJid
     const esGru = idGru.endsWith('@g.us')
-    const quiMan = msg.key.participant || msg.key.remoteJid
+    // Si es mio, el que manda soy yo
+    const quiMan = esMio ? (con.user.id) : (msg.key.participant || msg.key.remoteJid)
     const numLim = quiMan.split('@')[0]
     const texOri = (msg.message.conversation || msg.message.extendedTextMessage?.text || "")
     const tex = texOri.toLowerCase().trim()
@@ -104,7 +117,8 @@ async function iniBot() {
     // + / - SOLO: palabras, extranjeros, links (llevan info)
     // . TODO LO DEMAS: stickers, audios, videos, imagenes, documentos, multimedia, suspension, perdon, dame
     if (tex.startsWith('+') || tex.startsWith('-') || tex.startsWith('.')) {
-      if (!NUM_ADM.includes(numLim)) return
+      // Como el bot usa tu numero, si es mio ya sos admin. Si es de otro, tiene que estar en NUM_ADM
+      if (!esMio && !NUM_ADM.includes(numLim)) return
       const miPri = numLim + '@s.whatsapp.net'
       const borCom = async () => { if (esGru) { try { await con.sendMessage(idGru, { delete: msg.key }) } catch (e) {} } }
 
@@ -170,7 +184,6 @@ async function iniBot() {
             for (let l of nue) if (!dat.lis.links.includes(l)) dat.lis.links.push(l)
             await con.sendMessage(miPri, { text: `links ACTIVADO\nSolo se permiten: ${dat.lis.links.join(', ')}\nTodo lo demas se bloquea` })
           } else {
-            // Sin info = bloquea todos
             dat.lis.links = []
             await con.sendMessage(miPri, { text: 'links ACTIVADO\nSin lista = bloquea TODOS los links' })
           }
@@ -179,7 +192,6 @@ async function iniBot() {
         await borCom(); return
       }
 
-      // Si es + o - pero no es uno de los 3 con info, no hace nada
       if (tex.startsWith('+') || tex.startsWith('-')) return
 
       // ---------- .dame -> muestra TODO ----------
@@ -254,6 +266,8 @@ async function iniBot() {
     }
 
     if (!esGru) return
+    // Si es mio, no me modera nunca
+    if (esMio) return
     if (NUM_ADM.includes(numLim)) return
 
     // ================= MODERACION =================
@@ -292,6 +306,8 @@ async function iniBot() {
 
     if (debBor) {
       try {
+        // === COMO EL BOT SOS VOS, SI VOS SOS ADMIN YA ES ADMIN ===
+        // No hace falta hacer admin a nadie mas
         await con.sendMessage(idGru, { delete: msg.key })
         if (motSus) {
           const sus = dat.sus[quiMan]
@@ -307,7 +323,7 @@ async function iniBot() {
           }
           guaDat(); return
         }
-      } catch (e) { console.log('No pude borrar', e.message) }
+      } catch (e) { console.log('No pude borrar, ¿sos admin del grupo?', e.message) }
     }
   })
 }
