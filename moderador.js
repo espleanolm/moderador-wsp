@@ -1,5 +1,5 @@
 // ================= LIBRERIAS =================
-const { default: creSocWsp, useMulFilAutEst: usaEstSes } = require('@whiskeysockets/baileys')
+const { default: creSocWsp, useMultiFileAuthState: usaEstSes } = require('@whiskeysockets/baileys')
 const exp = require('express')
 const pin = require('pino')
 const fss = require('fs')
