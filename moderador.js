@@ -1,363 +1,507 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, delay, Browsers } = require('@whiskeysockets/baileys');
-const P = require('pino');
+/**
+ * SISTEMA DE MODERACIÓN PARA WHATSAPP CON BAILEYS
+ * - Vinculación por código de emparejamiento mostrado en consola.
+ * - Servidor HTTP mínimo para Render Free.
+ * - Sin rutas HTTP extra, sin base de datos (solo data.json).
+ * - Comandos de 3 letras, filtros automáticos y persistencia.
+ */
+
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  Browsers,
+  DisconnectReason,
+  delay
+} = require('@whiskeysockets/baileys');
+const pino = require('pino');
+const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const http = require('http');
 
+// ==================== CONFIGURACIÓN ====================
 const NUMERO_DUENO = '5492646795440';
-const ARCHIVO_DATOS = path.join(__dirname, 'data.json');
-const CARPETA_AUTH = 'auth';
-const LOGGER = P({ level: 'silent' });
+const JID_DUENO = `${NUMERO_DUENO}@s.whatsapp.net`;
+const AUTH_DIR = 'auth';
+const DATA_FILE = 'data.json';
 const PORT = process.env.PORT || 3000;
 
-let sock = null;
-let reconectando = false;
-let codigoActual = null;
-let codigoGeneradoEn = 0;
-let generandoCodigo = false;
-
-let datos = { grupos: {}, suspendidos: {}, antiFlood: {}, antiSpam: {}, metadataCache: {} };
-
-// ==================== SERVIDOR HTTP (mantiene Render despierto) ====================
-http.createServer(async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-
-  // Ruta para generar código nuevo
-  if (req.url === '/codigo') {
-    if (!sock) {
-      res.writeHead(503, { 'Content-Type': 'text/plain' });
-      return res.end('Bot no inicializado todavía. Esperá 10 segundos y recargá.');
-    }
-    if (sock.authState.creds.registered) {
-      res.writeHead(200, { 'Content-Type': 'text/plain' });
-      return res.end('✅ Ya estás vinculado. No necesitás código.');
-    }
-    if (generandoCodigo) {
-      res.writeHead(429, { 'Content-Type': 'text/plain' });
-      return res.end('⏳ Generando código... esperá 5 segundos y recargá.');
-    }
-    generandoCodigo = true;
-    try {
-      const codigo = await sock.requestPairingCode(NUMERO_DUENO);
-      codigoActual = codigo;
-      codigoGeneradoEn = Date.now();
-      const segundos = 60;
-      console.log('==========================================');
-      console.log(`📱 CODIGO DE VINCULACION: ${codigo}`);
-      console.log(`⏱️ Válido por ${segundos} segundos (hasta ${new Date(codigoGeneradoEn + segundos*1000).toLocaleTimeString()})`);
-      console.log('==========================================');
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(`<html><body style="font-family:sans-serif;text-align:center;padding:40px">
-        <h1>📱 Código de vinculación</h1>
-        <h2 style="font-size:48px;letter-spacing:8px;color:#25D366">${codigo}</h2>
-        <p>⏱️ Tenés <b>60 segundos</b> para ingresarlo en WhatsApp</p>
-        <p>WhatsApp → Dispositivos vinculados → Vincular con número de teléfono</p>
-        <p style="color:#999;font-size:12px">Generado a las ${new Date(codigoGeneradoEn).toLocaleTimeString()}</p>
-      </body></html>`);
-    } catch (e) {
-      console.error('❌ Error generando código:', e.message);
-      res.writeHead(500, { 'Content-Type': 'text/plain' });
-      return res.end('❌ Error: ' + e.message + '\n\nEsperá 10 segundos y recargá /codigo.');
-    } finally {
-      generandoCodigo = false;
-    }
-    return;
-  }
-
-  // Ruta de ping (para UptimeRobot o similar)
-  if (req.url === '/ping') {
-    res.writeHead(200, { 'Content-Type': 'text/plain' });
-    return res.end('pong');
-  }
-
-  // Ruta de estado
-  if (req.url === '/estado') {
-    const vinculado = sock?.authState?.creds?.registered || false;
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    return res.end(`<html><body style="font-family:sans-serif;padding:40px">
-      <h1>Estado del bot</h1>
-      <p>Vinculado: <b>${vinculado ? '✅ SÍ' : '❌ NO'}</b></p>
-      ${!vinculado ? '<p><a href="/codigo" style="font-size:24px">👉 Generar código de vinculación</a></p>' : ''}
-      <p>Último código: ${codigoActual || 'ninguno'}</p>
-      ${codigoActual ? `<p>Generado: ${new Date(codigoGeneradoEn).toLocaleTimeString()}</p>` : ''}
-    </body></html>`);
-  }
-
-  // Raíz
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end(`<html><body style="font-family:sans-serif;padding:40px">
-    <h1>🤖 Moderador WSP activo</h1>
-    <p><a href="/estado">Ver estado</a></p>
-    <p><a href="/codigo">Generar código de vinculación</a></p>
-  </body></html>`);
-}).listen(PORT, () => console.log(`🌐 HTTP escuchando en puerto ${PORT}`));
-
 // ==================== PERSISTENCIA ====================
-function cargarDatos() {
+let data = {
+  palabras: {},       // { groupId: [palabras] }
+  suspendidos: {},    // { groupId: { jid: { hasta, avisos } } }
+  linksActivo: {}     // { groupId: boolean }
+};
+
+function cargarData() {
   try {
-    if (fs.existsSync(ARCHIVO_DATOS)) {
-      datos = JSON.parse(fs.readFileSync(ARCHIVO_DATOS, 'utf-8'));
-      datos.grupos = datos.grupos || {};
-      datos.suspendidos = datos.suspendidos || {};
-      datos.antiFlood = datos.antiFlood || {};
-      datos.antiSpam = datos.antiSpam || {};
-      datos.metadataCache = datos.metadataCache || {};
+    if (fs.existsSync(DATA_FILE)) {
+      const raw = fs.readFileSync(DATA_FILE, 'utf8');
+      data = JSON.parse(raw);
+      // Asegurar estructura mínima
+      if (!data.palabras) data.palabras = {};
+      if (!data.suspendidos) data.suspendidos = {};
+      if (!data.linksActivo) data.linksActivo = {};
+      console.log('📂 Datos cargados desde data.json');
+    } else {
+      guardarData();
+      console.log('📂 data.json creado con estructura vacía');
     }
-  } catch (e) {
-    datos = { grupos: {}, suspendidos: {}, antiFlood: {}, antiSpam: {}, metadataCache: {} };
+  } catch (err) {
+    console.error('❌ Error cargando data.json:', err.message);
   }
 }
-function guardarDatos() {
-  try { fs.writeFileSync(ARCHIVO_DATOS, JSON.stringify(datos, null, 2), 'utf-8'); } catch (e) {}
+
+function guardarData() {
+  try {
+    fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+  } catch (err) {
+    console.error('❌ Error guardando data.json:', err.message);
+  }
 }
-setInterval(guardarDatos, 30000);
+
+// Guardar cada 30 segundos
+setInterval(guardarData, 30000);
+
+// ==================== SERVIDOR HTTP (RENDER) ====================
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('ok');
+});
+server.listen(PORT, () => {
+  console.log(`🌐 HTTP escuchando en puerto ${PORT}`);
+});
 
 // ==================== UTILIDADES ====================
 function obtenerJidReal(participant, participantAlt) {
-  if (participantAlt && participantAlt.includes('@s.whatsapp.net')) return participantAlt;
-  if (participant && participant.includes('@lid')) return participantAlt || participant;
+  // Si participantAlt termina en @s.whatsapp.net, es el número real.
+  if (participantAlt && participantAlt.endsWith('@s.whatsapp.net')) {
+    return participantAlt;
+  }
   return participant;
 }
-function numeroDeJid(jid) { return jid ? jid.split('@')[0] : ''; }
-function esDueno(jid) { return numeroDeJid(jid) === NUMERO_DUENO; }
-function configGrupo(grupoId) {
-  if (!datos.grupos[grupoId]) datos.grupos[grupoId] = { palabras: [], linksActivo: false };
-  return datos.grupos[grupoId];
+
+function esDueno(jid) {
+  return jid === JID_DUENO;
 }
-async function metadataGrupo(grupoId) {
-  const ahora = Date.now();
-  if (datos.metadataCache[grupoId] && (ahora - datos.metadataCache[grupoId].timestamp < 300000)) return datos.metadataCache[grupoId].metadata;
+
+function formatearCodigo(code) {
+  // El código suele venir como 8 caracteres. Insertar guion en medio.
+  if (code.length === 8) {
+    return `${code.slice(0, 4)}-${code.slice(4)}`;
+  }
+  return code;
+}
+
+// ==================== MOSTRAR CÓDIGO ====================
+function mostrarCodigo(code) {
+  const codeFormateado = formatearCodigo(code);
+  console.log('==========================================');
+  console.log(`📱 CODIGO DE VINCULACION: ${codeFormateado}`);
+  console.log('⏱️  TIENES 60 SEGUNDOS PARA INGRESARLO');
+  console.log('📲 WhatsApp > Dispositivos vinculados > ');
+  console.log('   Vincular con número de teléfono');
+  console.log('==========================================');
+}
+
+// ==================== SOLICITAR CÓDIGO CON REINTENTOS ====================
+async function solicitarCodigo(sock, intento = 1) {
   try {
-    const metadata = await sock.groupMetadata(grupoId);
-    datos.metadataCache[grupoId] = { metadata, timestamp: ahora };
-    return metadata;
-  } catch (e) { return null; }
-}
-async function botEsAdmin(grupoId) {
-  const metadata = await metadataGrupo(grupoId);
-  if (!metadata) return false;
-  const botJid = sock.user.id;
-  const p = metadata.participants.find(x => x.id === botJid);
-  return p && (p.admin === 'admin' || p.admin === 'superadmin');
-}
-async function borrarMensaje(grupoId, msgKey, motivo) {
-  try {
-    if (!(await botEsAdmin(grupoId))) return false;
-    await sock.sendMessage(grupoId, { delete: msgKey });
-    if (motivo) await sock.sendMessage(grupoId, { text: motivo });
-    return true;
-  } catch (e) { return false; }
-}
-async function enviarGrupo(grupoId, texto, mentions = []) {
-  try { await sock.sendMessage(grupoId, { text: texto, mentions }); } catch (e) {}
-}
-
-// ==================== TEXTOS ====================
-const REGLAS_GRUPO = `📋 *REGLAS DEL GRUPO*\n1. No spam.\n2. No links sin permiso.\n3. No palabras prohibidas.\n4. Respeto entre miembros.\n5. Cualquier infracción será sancionada.`;
-
-const AYUDA_CORTA = `🤖 *COMANDOS DISPONIBLES*\n.dam - Estado del bot\n.reg - Reglas del grupo\n.ayu - Esta ayuda\n.inf @usuario - Info del usuario\n.cie - Cerrar grupo (solo dueño)\n.abr - Abrir grupo (solo dueño)\n.pin - Fijar mensaje (responder)\n.bor - Borrar mensaje (responder, solo dueño)\n\n*Moderación (solo dueño)*\n+pal "palabra" - Agregar palabra prohibida\n-pal "palabra" - Quitar palabra prohibida\n+lin - Activar filtro de links\n-lin - Desactivar filtro de links\n.sus @usuario 1 - Suspender X días\n.qui @usuario - Quitar suspensión`;
-
-// ==================== COMANDOS ====================
-async function manejarComando(msg, grupoId, texto) {
-  const remitente = msg.key.participant;
-  const esDueño = esDueno(obtenerJidReal(remitente, msg.key.participantAlt));
-
-  if (texto === '.dam') {
-    const cfg = configGrupo(grupoId);
-    const susp = Object.keys(datos.suspendidos[grupoId] || {});
-    const lista = susp.length ? susp.map(j => `@${numeroDeJid(j)}`).join(', ') : 'Ninguno';
-    await enviarGrupo(grupoId, `📊 *ESTADO DEL BOT*\nPalabras: ${cfg.palabras.length ? cfg.palabras.join(', ') : 'Ninguna'}\nLinks: ${cfg.linksActivo ? '✅ Activado' : '❌ Desactivado'}\nSuspendidos (${susp.length}): ${lista}\nComandos: .dam .reg .ayu .inf .cie .abr .pin .bor +pal -pal +lin -lin .sus .qui`);
-    return true;
-  }
-  if (texto === '.reg') { await enviarGrupo(grupoId, REGLAS_GRUPO); return true; }
-  if (texto === '.ayu') { await enviarGrupo(grupoId, AYUDA_CORTA); return true; }
-
-  if (texto.startsWith('.inf ')) {
-    const m = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
-    if (!m) { await enviarGrupo(grupoId, '❌ Debes mencionar a un usuario.'); return true; }
-    const jidReal = obtenerJidReal(m, null);
-    const s = datos.suspendidos[grupoId]?.[jidReal];
-    const suspendido = s && s.hasta > Date.now();
-    await enviarGrupo(grupoId, `👤 *INFO*\nNúmero: +${numeroDeJid(jidReal)}\nSuspendido: ${suspendido ? `Sí (hasta ${new Date(s.hasta).toLocaleString()})` : 'No'}\nAvisos: ${s ? s.avisos : 0}/3`);
-    return true;
-  }
-
-  if (!esDueño) return false;
-
-  if (texto.startsWith('+pal ')) {
-    const match = texto.match(/^\+pal\s+"(.+)"$/);
-    if (!match) { await enviarGrupo(grupoId, '❌ Formato: +pal "palabra"'); return true; }
-    const palabra = match[1].toLowerCase();
-    const cfg = configGrupo(grupoId);
-    if (!cfg.palabras.includes(palabra)) { cfg.palabras.push(palabra); guardarDatos(); await enviarGrupo(grupoId, `✅ Palabra agregada: "${palabra}"`); }
-    else await enviarGrupo(grupoId, '⚠️ La palabra ya está en la lista.');
-    return true;
-  }
-  if (texto.startsWith('-pal ')) {
-    const match = texto.match(/^-pal\s+"(.+)"$/);
-    if (!match) { await enviarGrupo(grupoId, '❌ Formato: -pal "palabra"'); return true; }
-    const palabra = match[1].toLowerCase();
-    const cfg = configGrupo(grupoId);
-    const idx = cfg.palabras.indexOf(palabra);
-    if (idx !== -1) { cfg.palabras.splice(idx, 1); guardarDatos(); await enviarGrupo(grupoId, `✅ Palabra eliminada: "${palabra}"`); }
-    else await enviarGrupo(grupoId, '⚠️ La palabra no está en la lista.');
-    return true;
-  }
-  if (texto === '+lin') { configGrupo(grupoId).linksActivo = true; guardarDatos(); await enviarGrupo(grupoId, '✅ Filtro de links ACTIVADO.'); return true; }
-  if (texto === '-lin') { configGrupo(grupoId).linksActivo = false; guardarDatos(); await enviarGrupo(grupoId, '✅ Filtro de links DESACTIVADO.'); return true; }
-
-  if (texto.startsWith('.sus ')) {
-    const match = texto.match(/^\.sus\s+@(\d+)\s+(\d+)$/);
-    const m = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
-    if (!match || !m) { await enviarGrupo(grupoId, '❌ Formato: .sus @usuario 1'); return true; }
-    const dias = parseInt(match[2], 10);
-    const jidReal = obtenerJidReal(m, null);
-    if (esDueno(jidReal)) { await enviarGrupo(grupoId, '❌ No puedes suspender al dueño.'); return true; }
-    if (!datos.suspendidos[grupoId]) datos.suspendidos[grupoId] = {};
-    datos.suspendidos[grupoId][jidReal] = { hasta: Date.now() + dias * 86400000, avisos: 0 };
-    guardarDatos();
-    await enviarGrupo(grupoId, `✅ @${numeroDeJid(jidReal)} suspendido por ${dias} día(s).`, [jidReal]);
-    return true;
-  }
-  if (texto.startsWith('.qui ')) {
-    const m = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
-    if (!m) { await enviarGrupo(grupoId, '❌ Debes mencionar a un usuario.'); return true; }
-    const jidReal = obtenerJidReal(m, null);
-    if (datos.suspendidos[grupoId]?.[jidReal]) { delete datos.suspendidos[grupoId][jidReal]; guardarDatos(); await enviarGrupo(grupoId, `✅ Suspensión quitada a @${numeroDeJid(jidReal)}.`, [jidReal]); }
-    else await enviarGrupo(grupoId, '⚠️ El usuario no está suspendido.');
-    return true;
-  }
-  if (texto === '.cie') { try { await sock.groupSettingUpdate(grupoId, 'announcement'); await enviarGrupo(grupoId, '🔒 Grupo cerrado.'); } catch (e) { await enviarGrupo(grupoId, '❌ No pude cerrar (¿soy admin?).'); } return true; }
-  if (texto === '.abr') { try { await sock.groupSettingUpdate(grupoId, 'not_announcement'); await enviarGrupo(grupoId, '🔓 Grupo abierto.'); } catch (e) { await enviarGrupo(grupoId, '❌ No pude abrir (¿soy admin?).'); } return true; }
-  if (texto === '.pin') { await enviarGrupo(grupoId, '📌 Mensaje fijado (simulado).'); return true; }
-  if (texto === '.bor') {
-    const ctx = msg.message?.extendedTextMessage?.contextInfo;
-    if (!ctx?.quotedMessage) { await enviarGrupo(grupoId, '❌ Debes responder a un mensaje.'); return true; }
-    try { await sock.sendMessage(grupoId, { delete: { remoteJid: grupoId, fromMe: false, id: ctx.stanzaId, participant: ctx.participant } }); await enviarGrupo(grupoId, '🗑️ Mensaje borrado.'); }
-    catch (e) { await enviarGrupo(grupoId, '❌ No pude borrar.'); }
-    return true;
-  }
-  return false;
-}
-
-// ==================== FILTROS ====================
-async function aplicarFiltros(msg, grupoId, texto, remitenteReal) {
-  if (esDueno(remitenteReal)) return false;
-  const cfg = configGrupo(grupoId);
-
-  if (cfg.palabras.length > 0) {
-    const t = texto.toLowerCase();
-    for (const p of cfg.palabras) {
-      if (t.includes(p)) { await borrarMensaje(grupoId, msg.key, '🚫 Mensaje borrado: contiene palabra prohibida.'); return true; }
+    const code = await sock.requestPairingCode(NUMERO_DUENO);
+    mostrarCodigo(code);
+    // Advertencia después de 60 segundos
+    setTimeout(() => {
+      console.log('⚠️ El código puede haber vencido');
+    }, 60000);
+  } catch (err) {
+    console.error(`❌ Error solicitando código (intento ${intento}):`, err.message);
+    if (intento < 3) {
+      console.log('🔄 Reintentando en 5 segundos...');
+      await delay(5000);
+      await solicitarCodigo(sock, intento + 1);
+    } else {
+      console.error('❌ No se pudo solicitar el código después de 3 intentos.');
     }
   }
-  if (cfg.linksActivo && /(https?:\/\/|www\.|t\.me\/)/i.test(texto)) {
-    await borrarMensaje(grupoId, msg.key, '🔗 Links no permitidos.'); return true;
-  }
-  const s = datos.suspendidos[grupoId]?.[remitenteReal];
-  if (s && s.hasta > Date.now()) {
-    await borrarMensaje(grupoId, msg.key, null);
-    const avisos = s.avisos + 1;
-    if (avisos <= 3) {
-      await enviarGrupo(grupoId, `⚠️ AVISO (${avisos}/3): @${numeroDeJid(remitenteReal)} estás suspendido.`, [remitenteReal]);
-      datos.suspendidos[grupoId][remitenteReal].avisos = avisos; guardarDatos();
-    } else await enviarGrupo(grupoId, `🚫 @${numeroDeJid(remitenteReal)} ha superado el límite de avisos.`, [remitenteReal]);
-    return true;
-  } else if (s && s.hasta <= Date.now()) { delete datos.suspendidos[grupoId][remitenteReal]; guardarDatos(); }
-
-  if (!datos.antiFlood[grupoId]) datos.antiFlood[grupoId] = {};
-  if (!datos.antiFlood[grupoId][remitenteReal]) datos.antiFlood[grupoId][remitenteReal] = [];
-  const ahora = Date.now();
-  const tiempos = datos.antiFlood[grupoId][remitenteReal].filter(t => ahora - t < 10000);
-  tiempos.push(ahora);
-  datos.antiFlood[grupoId][remitenteReal] = tiempos;
-  if (tiempos.length >= 5) { await borrarMensaje(grupoId, msg.key, '🚫 Anti-flood: demasiados mensajes.'); return true; }
-
-  if (msg.message?.stickerMessage || msg.message?.imageMessage) {
-    const hash = msg.key.id;
-    if (!datos.antiSpam[grupoId]) datos.antiSpam[grupoId] = {};
-    if (!datos.antiSpam[grupoId][remitenteReal]) datos.antiSpam[grupoId][remitenteReal] = { hash: '', contador: 0 };
-    const r = datos.antiSpam[grupoId][remitenteReal];
-    if (r.hash === hash) { r.contador++; if (r.contador >= 3) { await borrarMensaje(grupoId, msg.key, '🚫 Anti-spam: contenido repetido.'); r.contador = 0; return true; } }
-    else { r.hash = hash; r.contador = 1; }
-  }
-  const mentions = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
-  if (mentions.length > 5) { await borrarMensaje(grupoId, msg.key, '🚫 Anti-mención masiva.'); return true; }
-  return false;
 }
 
-// ==================== MANEJO ====================
-async function manejarMensaje(msg) {
+// ==================== CONEXIÓN WHATSAPP ====================
+let sock = null;
+let codigoSolicitado = false;
+let reconectando = false;
+
+async function connectToWhatsApp() {
   try {
-    if (msg.key.fromMe) return;
-    const grupoId = msg.key.remoteJid;
-    if (!grupoId.endsWith('@g.us')) return;
-    const texto = msg.message?.conversation || msg.message?.extendedTextMessage?.text || msg.message?.imageMessage?.caption || msg.message?.videoMessage?.caption || '';
-    const remitenteReal = obtenerJidReal(msg.key.participant, msg.key.participantAlt);
-    if (esDueno(remitenteReal)) {
-      if (texto.startsWith('.') || texto.startsWith('+') || texto.startsWith('-')) await manejarComando(msg, grupoId, texto);
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const logger = pino({ level: 'silent' });
+
+    sock = makeWASocket({
+      auth: state,
+      logger,
+      browser: Browsers.ubuntu('Chrome'),
+      printQRInTerminal: false
+    });
+
+    // Guardar credenciales en cada actualización
+    sock.ev.on('creds.update', saveCreds);
+
+    // Manejo de conexión
+    sock.ev.on('connection.update', async (update) => {
+      try {
+        const { connection, lastDisconnect } = update;
+
+        // Si el socket está conectando o envía QR y NO está registrado, pedir código.
+        if ((connection === 'connecting' || connection === 'qr') && !state.creds.registered && !codigoSolicitado) {
+          codigoSolicitado = true;
+          await solicitarCodigo(sock);
+        }
+
+        if (connection === 'open') {
+          console.log('✅ CONECTADO!');
+          codigoSolicitado = false; // reset para futuras reconexiones
+        }
+
+        if (connection === 'close') {
+          const statusCode = lastDisconnect?.error?.output?.statusCode;
+          const loggedOut = statusCode === DisconnectReason.loggedOut;
+
+          if (loggedOut) {
+            console.log('🚪 Sesión cerrada (loggedOut). No se reconecta.');
+            return;
+          }
+
+          // Solo reconectar si YA está registrado.
+          if (state.creds.registered && !reconectando) {
+            reconectando = true;
+            console.log('🔄 Reconectando en 5 segundos...');
+            await delay(5000);
+            reconectando = false;
+            await connectToWhatsApp();
+          } else if (!state.creds.registered) {
+            console.log('🛑 No registrado. No se reconecta para no invalidar el código.');
+          }
+        }
+      } catch (err) {
+        console.error('❌ Error en connection.update:', err.message);
+      }
+    });
+
+    // ==================== EVENTOS DE MENSAJES ====================
+    sock.ev.on('messages.upsert', async (m) => {
+      try {
+        const msg = m.messages[0];
+        if (!msg) return;
+        if (!msg.key.remoteJid) return;
+
+        const groupId = msg.key.remoteJid;
+        // Solo grupos
+        if (!groupId.endsWith('@g.us')) return;
+
+        // Obtener JID real (soporte LID)
+        const participant = msg.key.participant || msg.key.remoteJid;
+        const participantAlt = msg.key.participantAlt || null;
+        const jidReal = obtenerJidReal(participant, participantAlt);
+
+        // Ignorar mensajes propios del bot (fromMe) PERO permitir comandos del dueño.
+        // Si fromMe es true y NO es un comando, ignorar.
+        const texto = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
+        const esComando = texto.startsWith('.') || texto.startsWith('+') || texto.startsWith('-');
+
+        if (msg.key.fromMe && !esComando) {
+          return; // mensaje del bot, ignorar
+        }
+
+        // Si es comando, solo el dueño puede ejecutarlo
+        if (esComando) {
+          if (!esDueno(jidReal)) {
+            // No es el dueño, ignorar comandos
+            return;
+          }
+          await procesarComando(msg, groupId, jidReal);
+          return;
+        }
+
+        // Si el dueño habla, no aplicar filtros
+        if (esDueno(jidReal)) return;
+
+        // Aplicar filtros automáticos
+        await aplicarFiltros(msg, groupId, jidReal, texto);
+
+      } catch (err) {
+        console.error('❌ Error en messages.upsert:', err.message);
+      }
+    });
+
+    // ==================== BIENVENIDA / DESPEDIDA ====================
+    sock.ev.on('group-participants.update', async (update) => {
+      try {
+        const { id, participants, action } = update;
+        if (!id.endsWith('@g.us')) return;
+
+        for (const p of participants) {
+          const jidReal = obtenerJidReal(p.id, p.phoneNumber || null);
+          if (action === 'add') {
+            await sock.sendMessage(id, {
+              text: `Bienvenido @${jidReal.split('@')[0]}, lee las reglas con .reg`,
+              mentions: [jidReal]
+            });
+          } else if (action === 'remove') {
+            await sock.sendMessage(id, {
+              text: `Se fue @${jidReal.split('@')[0]}`,
+              mentions: [jidReal]
+            });
+          }
+        }
+      } catch (err) {
+        console.error('❌ Error en group-participants.update:', err.message);
+      }
+    });
+
+  } catch (err) {
+    console.error('❌ Error en connectToWhatsApp:', err.message);
+  }
+}
+
+// ==================== PROCESAMIENTO DE COMANDOS ====================
+async function procesarComando(msg, groupId, jidReal) {
+  try {
+    const texto = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
+    const partes = texto.trim().split(/\s+/);
+    const cmd = partes[0];
+
+    // Solo comandos de 3 letras (o +pal, -pal, +lin, -lin)
+    const comandosValidos = ['.dam', '.reg', '.ayu', '.inf', '.cie', '.abr', '.pin', '.bor', '.sus', '.qui', '+pal', '-pal', '+lin', '-lin'];
+    if (!comandosValidos.includes(cmd)) return;
+
+    // ========== COMANDOS DE ESTADO Y AYUDA ==========
+    if (cmd === '.dam') {
+      const palabras = (data.palabras[groupId] || []).length;
+      const suspendidos = Object.keys(data.suspendidos[groupId] || {}).length;
+      const links = data.linksActivo[groupId] ? 'ON' : 'OFF';
+      await sock.sendMessage(groupId, {
+        text: `📊 Estado:\nPalabras prohibidas: ${palabras}\nLinks: ${links}\nSuspendidos: ${suspendidos}`
+      });
+    }
+
+    if (cmd === '.reg') {
+      await sock.sendMessage(groupId, {
+        text: '📜 Reglas del grupo:\n1. No palabras prohibidas\n2. No links (si está activo)\n3. No spam ni flood\n4. No menciones masivas\n5. Respeta a los demás'
+      });
+    }
+
+    if (cmd === '.ayu') {
+      await sock.sendMessage(groupId, {
+        text: '🤖 Comandos disponibles:\n.dam - Estado\n.reg - Reglas\n.ayu - Ayuda\n.inf @usuario - Info usuario\n.cie - Cerrar grupo\n.abr - Abrir grupo\n.pin - Fijar mensaje\n.bor - Borrar mensaje\n+pal "palabra" - Agregar palabra\n-pal "palabra" - Quitar palabra\n+lin - Activar links\n-lin - Desactivar links\n.sus @usuario 1 - Suspender X días\n.qui @usuario - Quitar suspensión'
+      });
+    }
+
+    // ========== INFO DE USUARIO ==========
+    if (cmd === '.inf') {
+      const mentioned = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
+      if (mentioned.length === 0) return;
+      const target = obtenerJidReal(mentioned[0], null);
+      const susp = data.suspendidos[groupId]?.[target];
+      const suspendido = susp && susp.hasta > Date.now();
+      const avisos = susp ? susp.avisos : 0;
+      await sock.sendMessage(groupId, {
+        text: `ℹ️ Info de @${target.split('@')[0]}:\nNúmero: ${target.split('@')[0]}\nSuspendido: ${suspendido ? 'Sí' : 'No'}\nAvisos: ${avisos}`,
+        mentions: [target]
+      });
+    }
+
+    // ========== CERRAR / ABRIR GRUPO ==========
+    if (cmd === '.cie') {
+      await sock.groupSettingUpdate(groupId, 'announcement');
+      await sock.sendMessage(groupId, { text: '🔒 Grupo cerrado. Solo admins pueden hablar.' });
+    }
+
+    if (cmd === '.abr') {
+      await sock.groupSettingUpdate(groupId, 'not_announcement');
+      await sock.sendMessage(groupId, { text: '🔓 Grupo abierto. Todos pueden hablar.' });
+    }
+
+    // ========== FIJAR / BORRAR MENSAJE ==========
+    if (cmd === '.pin') {
+      const quoted = msg.message?.extendedTextMessage?.contextInfo?.stanzaId;
+      if (quoted) {
+        await sock.sendMessage(groupId, { pin: { id: quoted, type: 1 } });
+        await sock.sendMessage(groupId, { text: '📌 Mensaje fijado.' });
+      }
+    }
+
+    if (cmd === '.bor') {
+      const quoted = msg.message?.extendedTextMessage?.contextInfo?.stanzaId;
+      if (quoted) {
+        await sock.sendMessage(groupId, { delete: { remoteJid: groupId, fromMe: false, id: quoted, participant: msg.key.participant } });
+        await sock.sendMessage(groupId, { text: '🗑️ Mensaje borrado.' });
+      }
+    }
+
+    // ========== PALABRAS PROHIBIDAS ==========
+    if (cmd === '+pal') {
+      const match = texto.match(/\+pal\s+"(.+?)"/);
+      if (match) {
+        const palabra = match[1].toLowerCase();
+        if (!data.palabras[groupId]) data.palabras[groupId] = [];
+        if (!data.palabras[groupId].includes(palabra)) {
+          data.palabras[groupId].push(palabra);
+          guardarData();
+          await sock.sendMessage(groupId, { text: `✅ Palabra "${palabra}" agregada.` });
+        }
+      }
+    }
+
+    if (cmd === '-pal') {
+      const match = texto.match(/-pal\s+"(.+?)"/);
+      if (match) {
+        const palabra = match[1].toLowerCase();
+        if (data.palabras[groupId]) {
+          data.palabras[groupId] = data.palabras[groupId].filter(p => p !== palabra);
+          guardarData();
+          await sock.sendMessage(groupId, { text: `✅ Palabra "${palabra}" eliminada.` });
+        }
+      }
+    }
+
+    // ========== FILTRO DE LINKS ==========
+    if (cmd === '+lin') {
+      data.linksActivo[groupId] = true;
+      guardarData();
+      await sock.sendMessage(groupId, { text: '🔗 Filtro de links ACTIVADO.' });
+    }
+
+    if (cmd === '-lin') {
+      data.linksActivo[groupId] = false;
+      guardarData();
+      await sock.sendMessage(groupId, { text: '🔗 Filtro de links DESACTIVADO.' });
+    }
+
+    // ========== SUSPENSIÓN ==========
+    if (cmd === '.sus') {
+      const mentioned = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
+      if (mentioned.length === 0) return;
+      const target = obtenerJidReal(mentioned[0], null);
+      const dias = parseInt(partes[2]) || 1;
+      const hasta = Date.now() + dias * 24 * 60 * 60 * 1000;
+      if (!data.suspendidos[groupId]) data.suspendidos[groupId] = {};
+      data.suspendidos[groupId][target] = { hasta, avisos: 0 };
+      guardarData();
+      await sock.sendMessage(groupId, {
+        text: `⛔ @${target.split('@')[0]} suspendido por ${dias} día(s).`,
+        mentions: [target]
+      });
+    }
+
+    if (cmd === '.qui') {
+      const mentioned = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
+      if (mentioned.length === 0) return;
+      const target = obtenerJidReal(mentioned[0], null);
+      if (data.suspendidos[groupId]?.[target]) {
+        delete data.suspendidos[groupId][target];
+        guardarData();
+        await sock.sendMessage(groupId, {
+          text: `✅ Suspensión de @${target.split('@')[0]} levantada.`,
+          mentions: [target]
+        });
+      }
+    }
+
+  } catch (err) {
+    console.error('❌ Error en procesarComando:', err.message);
+  }
+}
+
+// ==================== FILTROS AUTOMÁTICOS ====================
+async function aplicarFiltros(msg, groupId, jidReal, texto) {
+  try {
+    // 1. Palabras prohibidas
+    const palabras = data.palabras[groupId] || [];
+    for (const palabra of palabras) {
+      if (texto.toLowerCase().includes(palabra)) {
+        await sock.sendMessage(groupId, { delete: { remoteJid: groupId, fromMe: false, id: msg.key.id, participant: msg.key.participant } });
+        await sock.sendMessage(groupId, { text: 'Mensaje borrado: contiene palabra prohibida' });
+        return;
+      }
+    }
+
+    // 2. Links
+    if (data.linksActivo[groupId]) {
+      const linkRegex = /(https?:\/\/|www\.|t\.me)/i;
+      if (linkRegex.test(texto)) {
+        await sock.sendMessage(groupId, { delete: { remoteJid: groupId, fromMe: false, id: msg.key.id, participant: msg.key.participant } });
+        await sock.sendMessage(groupId, { text: 'Links no permitidos' });
+        return;
+      }
+    }
+
+    // 3. Suspensión
+    const susp = data.suspendidos[groupId]?.[jidReal];
+    if (susp) {
+      if (susp.hasta > Date.now()) {
+        susp.avisos = (susp.avisos || 0) + 1;
+        guardarData();
+        await sock.sendMessage(groupId, { delete: { remoteJid: groupId, fromMe: false, id: msg.key.id, participant: msg.key.participant } });
+        if (susp.avisos >= 3) {
+          await sock.sendMessage(groupId, { text: `@${jidReal.split('@')[0]} ha superado el límite de avisos.`, mentions: [jidReal] });
+        } else {
+          await sock.sendMessage(groupId, { text: `AVISO (${susp.avisos}/3): @${jidReal.split('@')[0]} estas suspendido`, mentions: [jidReal] });
+        }
+        return;
+      } else {
+        // Expiró la suspensión
+        delete data.suspendidos[groupId][jidReal];
+        guardarData();
+      }
+    }
+
+    // 4. Anti-flood: 5 mensajes en 10 segundos
+    if (!global.floodMap) global.floodMap = new Map();
+    const keyFlood = `${groupId}:${jidReal}`;
+    const ahora = Date.now();
+    if (!global.floodMap.has(keyFlood)) global.floodMap.set(keyFlood, []);
+    const timestamps = global.floodMap.get(keyFlood).filter(t => ahora - t < 10000);
+    timestamps.push(ahora);
+    global.floodMap.set(keyFlood, timestamps);
+    if (timestamps.length >= 5) {
+      await sock.sendMessage(groupId, { delete: { remoteJid: groupId, fromMe: false, id: msg.key.id, participant: msg.key.participant } });
+      await sock.sendMessage(groupId, { text: 'Anti-flood: demasiados mensajes en poco tiempo' });
       return;
     }
-    const filtrado = await aplicarFiltros(msg, grupoId, texto, remitenteReal);
-    if (filtrado) return;
-  } catch (e) {}
-}
 
-async function manejarParticipantes(update) {
-  try {
-    const { id, participants, action } = update;
-    if (action === 'add') for (const jid of participants) await enviarGrupo(id, `👋 Bienvenido @${numeroDeJid(jid)}, lee las reglas con .reg`, [jid]);
-    else if (action === 'remove') for (const jid of participants) await enviarGrupo(id, `👋 Se fue @${numeroDeJid(jid)}`, [jid]);
-  } catch (e) {}
+    // 5. Anti-spam: mismo sticker/imagen 3 veces seguidas
+    if (msg.message?.stickerMessage || msg.message?.imageMessage) {
+      if (!global.spamMap) global.spamMap = new Map();
+      const keySpam = `${groupId}:${jidReal}`;
+      const tipo = msg.message.stickerMessage ? 'sticker' : 'image';
+      const hash = msg.message.stickerMessage?.fileSha256 || msg.message.imageMessage?.fileSha256;
+      if (!global.spamMap.has(keySpam)) global.spamMap.set(keySpam, { tipo, hash, count: 0 });
+      const entry = global.spamMap.get(keySpam);
+      if (entry.tipo === tipo && entry.hash === hash) {
+        entry.count++;
+      } else {
+        entry.tipo = tipo;
+        entry.hash = hash;
+        entry.count = 1;
+      }
+      if (entry.count >= 3) {
+        await sock.sendMessage(groupId, { delete: { remoteJid: groupId, fromMe: false, id: msg.key.id, participant: msg.key.participant } });
+        await sock.sendMessage(groupId, { text: 'Anti-spam: mismo contenido repetido' });
+        return;
+      }
+    }
+
+    // 6. Anti-mención masiva (>5 menciones)
+    const mentions = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
+    if (mentions.length > 5) {
+      await sock.sendMessage(groupId, { delete: { remoteJid: groupId, fromMe: false, id: msg.key.id, participant: msg.key.participant } });
+      await sock.sendMessage(groupId, { text: 'Menciones masivas no permitidas' });
+      return;
+    }
+
+  } catch (err) {
+    console.error('❌ Error en aplicarFiltros:', err.message);
+  }
 }
 
 // ==================== INICIO ====================
-async function iniciarBot() {
-  cargarDatos();
-  const { state, saveCreds } = await useMultiFileAuthState(CARPETA_AUTH);
-  sock = makeWASocket({
-    auth: state,
-    logger: LOGGER,
-    printQRInTerminal: false,
-    browser: Browsers.ubuntu('Chrome')
-  });
-  sock.ev.on('creds.update', saveCreds);
-
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect } = update;
-
-    if (connection === 'open') {
-      console.log('✅ CONECTADO!');
-      console.log('🔗 Vinculado correctamente. Podés usar los comandos.');
-      codigoActual = null; // limpiar código usado
-    }
-
-    if (connection === 'connecting') {
-      console.log('🔄 Conectando a WhatsApp...');
-    }
-
-    if (connection === 'close') {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      if (shouldReconnect && !reconectando) {
-        reconectando = true;
-        console.log('🔄 Desconectado. Reconectando en 5 segundos...');
-        await delay(5000);
-        reconectando = false;
-        iniciarBot();
-      } else {
-        console.log('🚪 Sesión cerrada. Hacé deploy de nuevo para reconectar.');
-      }
-    }
-  });
-
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
-    for (const m of messages) await manejarMensaje(m);
-  });
-
-  sock.ev.on('group-participants.update', manejarParticipantes);
-  setInterval(guardarDatos, 60000);
-}
-
-iniciarBot().catch(e => console.error('❌ Error crítico:', e));
+cargarData();
+connectToWhatsApp();
