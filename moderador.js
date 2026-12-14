@@ -1,4 +1,4 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, delay, Browsers } = require('@whiskeysockets/baileys'); // 👈 Browsers
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, delay, Browsers } = require('@whiskeysockets/baileys');
 const P = require('pino');
 const fs = require('fs');
 const path = require('path');
@@ -10,18 +10,89 @@ const CARPETA_AUTH = 'auth';
 const LOGGER = P({ level: 'silent' });
 const PORT = process.env.PORT || 3000;
 
-http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain' });
-  res.end('Moderador WSP activo');
-}).listen(PORT, () => console.log(`🌐 HTTP escuchando en puerto ${PORT}`));
-
 let sock = null;
 let reconectando = false;
-let codigoSolicitado = false;
-let intentosCodigo = 0; // 👈 NUEVO: máximo 3 intentos
+let codigoActual = null;
+let codigoGeneradoEn = 0;
+let generandoCodigo = false;
 
 let datos = { grupos: {}, suspendidos: {}, antiFlood: {}, antiSpam: {}, metadataCache: {} };
 
+// ==================== SERVIDOR HTTP (mantiene Render despierto) ====================
+http.createServer(async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+
+  // Ruta para generar código nuevo
+  if (req.url === '/codigo') {
+    if (!sock) {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      return res.end('Bot no inicializado todavía. Esperá 10 segundos y recargá.');
+    }
+    if (sock.authState.creds.registered) {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      return res.end('✅ Ya estás vinculado. No necesitás código.');
+    }
+    if (generandoCodigo) {
+      res.writeHead(429, { 'Content-Type': 'text/plain' });
+      return res.end('⏳ Generando código... esperá 5 segundos y recargá.');
+    }
+    generandoCodigo = true;
+    try {
+      const codigo = await sock.requestPairingCode(NUMERO_DUENO);
+      codigoActual = codigo;
+      codigoGeneradoEn = Date.now();
+      const segundos = 60;
+      console.log('==========================================');
+      console.log(`📱 CODIGO DE VINCULACION: ${codigo}`);
+      console.log(`⏱️ Válido por ${segundos} segundos (hasta ${new Date(codigoGeneradoEn + segundos*1000).toLocaleTimeString()})`);
+      console.log('==========================================');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(`<html><body style="font-family:sans-serif;text-align:center;padding:40px">
+        <h1>📱 Código de vinculación</h1>
+        <h2 style="font-size:48px;letter-spacing:8px;color:#25D366">${codigo}</h2>
+        <p>⏱️ Tenés <b>60 segundos</b> para ingresarlo en WhatsApp</p>
+        <p>WhatsApp → Dispositivos vinculados → Vincular con número de teléfono</p>
+        <p style="color:#999;font-size:12px">Generado a las ${new Date(codigoGeneradoEn).toLocaleTimeString()}</p>
+      </body></html>`);
+    } catch (e) {
+      console.error('❌ Error generando código:', e.message);
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      return res.end('❌ Error: ' + e.message + '\n\nEsperá 10 segundos y recargá /codigo.');
+    } finally {
+      generandoCodigo = false;
+    }
+    return;
+  }
+
+  // Ruta de ping (para UptimeRobot o similar)
+  if (req.url === '/ping') {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    return res.end('pong');
+  }
+
+  // Ruta de estado
+  if (req.url === '/estado') {
+    const vinculado = sock?.authState?.creds?.registered || false;
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(`<html><body style="font-family:sans-serif;padding:40px">
+      <h1>Estado del bot</h1>
+      <p>Vinculado: <b>${vinculado ? '✅ SÍ' : '❌ NO'}</b></p>
+      ${!vinculado ? '<p><a href="/codigo" style="font-size:24px">👉 Generar código de vinculación</a></p>' : ''}
+      <p>Último código: ${codigoActual || 'ninguno'}</p>
+      ${codigoActual ? `<p>Generado: ${new Date(codigoGeneradoEn).toLocaleTimeString()}</p>` : ''}
+    </body></html>`);
+  }
+
+  // Raíz
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(`<html><body style="font-family:sans-serif;padding:40px">
+    <h1>🤖 Moderador WSP activo</h1>
+    <p><a href="/estado">Ver estado</a></p>
+    <p><a href="/codigo">Generar código de vinculación</a></p>
+  </body></html>`);
+}).listen(PORT, () => console.log(`🌐 HTTP escuchando en puerto ${PORT}`));
+
+// ==================== PERSISTENCIA ====================
 function cargarDatos() {
   try {
     if (fs.existsSync(ARCHIVO_DATOS)) {
@@ -41,6 +112,7 @@ function guardarDatos() {
 }
 setInterval(guardarDatos, 30000);
 
+// ==================== UTILIDADES ====================
 function obtenerJidReal(participant, participantAlt) {
   if (participantAlt && participantAlt.includes('@s.whatsapp.net')) return participantAlt;
   if (participant && participant.includes('@lid')) return participantAlt || participant;
@@ -80,10 +152,12 @@ async function enviarGrupo(grupoId, texto, mentions = []) {
   try { await sock.sendMessage(grupoId, { text: texto, mentions }); } catch (e) {}
 }
 
+// ==================== TEXTOS ====================
 const REGLAS_GRUPO = `📋 *REGLAS DEL GRUPO*\n1. No spam.\n2. No links sin permiso.\n3. No palabras prohibidas.\n4. Respeto entre miembros.\n5. Cualquier infracción será sancionada.`;
 
 const AYUDA_CORTA = `🤖 *COMANDOS DISPONIBLES*\n.dam - Estado del bot\n.reg - Reglas del grupo\n.ayu - Esta ayuda\n.inf @usuario - Info del usuario\n.cie - Cerrar grupo (solo dueño)\n.abr - Abrir grupo (solo dueño)\n.pin - Fijar mensaje (responder)\n.bor - Borrar mensaje (responder, solo dueño)\n\n*Moderación (solo dueño)*\n+pal "palabra" - Agregar palabra prohibida\n-pal "palabra" - Quitar palabra prohibida\n+lin - Activar filtro de links\n-lin - Desactivar filtro de links\n.sus @usuario 1 - Suspender X días\n.qui @usuario - Quitar suspensión`;
 
+// ==================== COMANDOS ====================
 async function manejarComando(msg, grupoId, texto) {
   const remitente = msg.key.participant;
   const esDueño = esDueno(obtenerJidReal(remitente, msg.key.participantAlt));
@@ -166,6 +240,7 @@ async function manejarComando(msg, grupoId, texto) {
   return false;
 }
 
+// ==================== FILTROS ====================
 async function aplicarFiltros(msg, grupoId, texto, remitenteReal) {
   if (esDueno(remitenteReal)) return false;
   const cfg = configGrupo(grupoId);
@@ -211,6 +286,7 @@ async function aplicarFiltros(msg, grupoId, texto, remitenteReal) {
   return false;
 }
 
+// ==================== MANEJO ====================
 async function manejarMensaje(msg) {
   try {
     if (msg.key.fromMe) return;
@@ -235,28 +311,7 @@ async function manejarParticipantes(update) {
   } catch (e) {}
 }
 
-// 👈 NUEVO: función que pide el código con reintentos controlados
-async function pedirCodigo() {
-  if (codigoSolicitado) return;
-  codigoSolicitado = true;
-  while (intentosCodigo < 3) {
-    intentosCodigo++;
-    try {
-      await delay(1500);
-      const codigo = await sock.requestPairingCode(NUMERO_DUENO);
-      console.log(`📱 CODIGO DE VINCULACION: ${codigo}`);
-      console.log('⏳ Esperando que vincules el dispositivo...');
-      return; // éxito
-    } catch (e) {
-      console.log(`⚠️ Intento ${intentosCodigo}/3 fallido: ${e.message}`);
-      if (intentosCodigo < 3) await delay(3000); // esperar antes de reintentar
-    }
-  }
-  console.log('❌ No se pudo obtener el código. Hacé Manual Deploy en Render para reintentar.');
-  codigoSolicitado = false; // permitir reintento en próximo deploy
-  intentosCodigo = 0;
-}
-
+// ==================== INICIO ====================
 async function iniciarBot() {
   cargarDatos();
   const { state, saveCreds } = await useMultiFileAuthState(CARPETA_AUTH);
@@ -264,33 +319,34 @@ async function iniciarBot() {
     auth: state,
     logger: LOGGER,
     printQRInTerminal: false,
-    browser: Browsers.ubuntu('Chrome') // 👈 NUEVO: browser válido
+    browser: Browsers.ubuntu('Chrome')
   });
   sock.ev.on('creds.update', saveCreds);
-
-  // 👈 NUEVO: pedir el código apenas se crea el socket, sin esperar 'open'
-  if (!sock.authState.creds.registered) {
-    pedirCodigo(); // no await, se ejecuta en paralelo
-  }
 
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect } = update;
 
     if (connection === 'open') {
       console.log('✅ CONECTADO!');
+      console.log('🔗 Vinculado correctamente. Podés usar los comandos.');
+      codigoActual = null; // limpiar código usado
+    }
+
+    if (connection === 'connecting') {
+      console.log('🔄 Conectando a WhatsApp...');
     }
 
     if (connection === 'close') {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      if (shouldReconnect && !reconectando && sock.authState.creds.registered) {
+      if (shouldReconnect && !reconectando) {
         reconectando = true;
-        console.log('🔄 Reconectando en 5 segundos...');
+        console.log('🔄 Desconectado. Reconectando en 5 segundos...');
         await delay(5000);
         reconectando = false;
         iniciarBot();
-      } else if (!sock.authState.creds.registered) {
-        console.log('⏸️ Aún no vinculado. Esperando que ingreses el código...');
+      } else {
+        console.log('🚪 Sesión cerrada. Hacé deploy de nuevo para reconectar.');
       }
     }
   });
